@@ -1,16 +1,12 @@
-// Copyright (c) FIRST and other WPILib contributors.
-// Open Source Software; you can modify and/or share it under the terms of
-// the WPILib BSD license file in the root directory of this project.
-
 package frc.robot;
 
 import static edu.wpi.first.units.Units.*;
 
-import com.ctre.phoenix6.swerve.SwerveModule.DriveRequestType;
 import com.ctre.phoenix6.swerve.SwerveRequest;
 import com.pathplanner.lib.auto.AutoBuilder;
 
 import edu.wpi.first.math.geometry.Rotation2d;
+import edu.wpi.first.wpilibj.DriverStation;
 import edu.wpi.first.wpilibj.smartdashboard.SendableChooser;
 import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;
 import edu.wpi.first.wpilibj2.command.Command;
@@ -21,94 +17,160 @@ import edu.wpi.first.wpilibj2.command.sysid.SysIdRoutine.Direction;
 
 import frc.robot.generated.TunerConstants;
 import frc.robot.subsystems.CommandSwerveDrivetrain;
+import frc.robot.subsystems.DrivetrainState;
 
 public class RobotContainer {
-    private double MaxSpeed = .9 * TunerConstants.kSpeedAt12Volts.in(MetersPerSecond); // kSpeedAt12Volts desired top speed
-    private double MaxAngularRate = RotationsPerSecond.of(0.75).in(RadiansPerSecond); // 3/4 of a rotation per second max angular velocity
+    public enum RobotState {
+        DISABLED,
+        TELEOP_DRIVE,
+        BRAKE,
+        POINT_WHEELS,
+        SYSID,
+        AUTONOMOUS
+    }
 
-    /* Setting up bindings for necessary control of the swerve drive platform */
-    private final SwerveRequest.FieldCentric drive = new SwerveRequest.FieldCentric()
-            .withDeadband(MaxSpeed * 0.1).withRotationalDeadband(MaxAngularRate * 0.1) // Add a 10% deadband
-            .withDriveRequestType(DriveRequestType.OpenLoopVoltage); // Use open-loop control for drive motors
-    private final SwerveRequest.SwerveDriveBrake brake = new SwerveRequest.SwerveDriveBrake();
-    private final SwerveRequest.PointWheelsAt point = new SwerveRequest.PointWheelsAt();
+    private final double MaxSpeed = 0.9 * TunerConstants.kSpeedAt12Volts.in(MetersPerSecond);
+    private final double MaxAngularRate = RotationsPerSecond.of(0.75).in(RadiansPerSecond);
+
+    // Separate auto drive request with no deadband so slow auto speeds aren't zeroed out
+    private final SwerveRequest.FieldCentric autoDrive = new SwerveRequest.FieldCentric();
+    private final SwerveRequest.Idle idle = new SwerveRequest.Idle();
 
     private final Telemetry logger = new Telemetry(MaxSpeed);
-
-    private final CommandXboxController joystick = new CommandXboxController(0);
-
+    private final CommandXboxController driverXbox = new CommandXboxController(0);
     public final CommandSwerveDrivetrain drivetrain = TunerConstants.createDrivetrain();
 
     private final SendableChooser<Command> autoChooser;
+    private RobotState m_robotState = RobotState.DISABLED;
 
     public RobotContainer() {
+        drivetrain.configureDeadbands(MaxSpeed * 0.1, MaxAngularRate * 0.1);
+        drivetrain.setDefaultCommand(drivetrain.runStateMachine());
+
         configureBindings();
 
-        // Populate SendableChooser with all PathPlanner autos in src/main/deploy/pathplanner/autos
         autoChooser = AutoBuilder.buildAutoChooser();
-
-        // Optional: include the fallback drive-forward routine as an option
-        autoChooser.addOption("Drive Forward (5s)", getDriveForwardAuto());
-
+        autoChooser.setDefaultOption("Drive Forward (5s)", getDriveForwardAuto());
         SmartDashboard.putData("Auto Choices", autoChooser);
     }
 
+    public RobotState getRobotState() {
+        return m_robotState;
+    }
+
+    private void transitionTo(RobotState nextState) {
+        if (m_robotState == nextState) {
+            return;
+        }
+        m_robotState = nextState;
+
+        switch (nextState) {
+            case DISABLED -> drivetrain.requestState(DrivetrainState.IDLE);
+            case TELEOP_DRIVE -> drivetrain.requestState(DrivetrainState.FIELD_CENTRIC);
+            case BRAKE -> drivetrain.requestState(DrivetrainState.BRAKE);
+            case POINT_WHEELS -> drivetrain.requestState(DrivetrainState.POINT_WHEELS);
+            case SYSID, AUTONOMOUS -> {
+                // Controlled directly by the active SysId or Autonomous command
+            }
+        }
+    }
+
     private void configureBindings() {
-        // Note that X is defined as forward according to WPILib convention,
-        // and Y is defined as to the left according to WPILib convention.
-        drivetrain.setDefaultCommand(
-            // Drivetrain will execute this command periodically
-            drivetrain.applyRequest(() ->
-                drive.withVelocityX(-joystick.getLeftY() * MaxSpeed) // Drive forward with negative Y (forward)
-                    .withVelocityY(-joystick.getLeftX() * MaxSpeed) // Drive left with negative X (left)
-                    .withRotationalRate(-joystick.getRightX() * MaxAngularRate) // Drive counterclockwise with negative X (left)
-            )
+        // Mode-level state transitions
+        RobotModeTriggers.disabled().onTrue(
+            Commands.runOnce(() -> transitionTo(RobotState.DISABLED), drivetrain)
+                .ignoringDisable(true)
         );
 
-        // Idle while the robot is disabled. This ensures the configured
-        // neutral mode is applied to the drive motors while disabled.
-        final var idle = new SwerveRequest.Idle();
-        RobotModeTriggers.disabled().whileTrue(
-            drivetrain.applyRequest(() -> idle).ignoringDisable(true)
+        RobotModeTriggers.teleop().onTrue(
+            Commands.runOnce(() -> transitionTo(RobotState.TELEOP_DRIVE), drivetrain)
         );
 
-        joystick.a().whileTrue(drivetrain.applyRequest(() -> brake));
-        joystick.b().whileTrue(drivetrain.applyRequest(() ->
-            point.withModuleDirection(new Rotation2d(-joystick.getLeftY(), -joystick.getLeftX()))
-        ));
+        RobotModeTriggers.autonomous().onTrue(
+            Commands.runOnce(() -> transitionTo(RobotState.AUTONOMOUS))
+        );
 
-        // Run SysId routines when holding back/start and X/Y.
-        // Note that each routine should be run exactly once in a single log.
-        joystick.back().and(joystick.y()).whileTrue(drivetrain.sysIdDynamic(Direction.kForward));
-        joystick.back().and(joystick.x()).whileTrue(drivetrain.sysIdDynamic(Direction.kReverse));
-        joystick.start().and(joystick.y()).whileTrue(drivetrain.sysIdQuasistatic(Direction.kForward));
-        joystick.start().and(joystick.x()).whileTrue(drivetrain.sysIdQuasistatic(Direction.kReverse));
+        // Continuously read driver sticks and update teleop state
+        Commands.run(() -> {
+            double leftX = -driverXbox.getLeftX();
+            double leftY = -driverXbox.getLeftY();
+            double rightX = -driverXbox.getRightX();
 
-        // Reset the field-centric heading on left bumper press.
-        joystick.leftBumper().onTrue(drivetrain.runOnce(drivetrain::seedFieldCentric));
+            drivetrain.setDesiredFieldSpeeds(
+                leftY * MaxSpeed,
+                leftX * MaxSpeed,
+                rightX * MaxAngularRate
+            );
+
+            // Only update wheel angle if stick is pushed outside deadband to avoid Rotation2d(0, 0) error
+            if (Math.hypot(leftY, leftX) > 0.1) {
+                drivetrain.setDesiredWheelDirection(new Rotation2d(leftY, leftX));
+            }
+
+            if (DriverStation.isDisabled()) {
+                transitionTo(RobotState.DISABLED);
+            } else if (DriverStation.isTeleop() && m_robotState != RobotState.SYSID) {
+                if (driverXbox.y().getAsBoolean() && !driverXbox.back().getAsBoolean() && !driverXbox.start().getAsBoolean()) {
+                    transitionTo(RobotState.BRAKE);
+                } else if (driverXbox.b().getAsBoolean()) {
+                    transitionTo(RobotState.POINT_WHEELS);
+                } else {
+                    transitionTo(RobotState.TELEOP_DRIVE);
+                }
+            }
+        }).ignoringDisable(true).schedule();
+
+        // SysId state bindings
+        driverXbox.back().and(driverXbox.y()).whileTrue(
+            runSysIdState(DrivetrainState.SYSID_DYNAMIC_FORWARD, drivetrain.sysIdDynamic(Direction.kForward))
+        );
+        driverXbox.back().and(driverXbox.x()).whileTrue(
+            runSysIdState(DrivetrainState.SYSID_DYNAMIC_REVERSE, drivetrain.sysIdDynamic(Direction.kReverse))
+        );
+        driverXbox.start().and(driverXbox.y()).whileTrue(
+            runSysIdState(DrivetrainState.SYSID_QUASISTATIC_FORWARD, drivetrain.sysIdQuasistatic(Direction.kForward))
+        );
+        driverXbox.start().and(driverXbox.x()).whileTrue(
+            runSysIdState(DrivetrainState.SYSID_QUASISTATIC_REVERSE, drivetrain.sysIdQuasistatic(Direction.kReverse))
+        );
+
+        // Reset field-centric heading
+        driverXbox.a().onTrue(drivetrain.runOnce(drivetrain::seedFieldCentric));
 
         drivetrain.registerTelemetry(logger::telemeterize);
     }
 
-    private Command getDriveForwardAuto() {
-        final var idle = new SwerveRequest.Idle();
+    private Command runSysIdState(DrivetrainState sysIdState, Command sysIdCommand) {
         return Commands.sequence(
-            // Reset our field centric heading to match the robot
-            // facing away from our alliance station wall (0 deg).
+            Commands.runOnce(() -> {
+                m_robotState = RobotState.SYSID;
+                drivetrain.requestState(sysIdState);
+            }),
+            sysIdCommand
+        ).finallyDo(() -> transitionTo(DriverStation.isTeleop() ? RobotState.TELEOP_DRIVE : RobotState.DISABLED));
+    }
+
+    private Command getDriveForwardAuto() {
+        return Commands.sequence(
+            Commands.runOnce(() -> transitionTo(RobotState.AUTONOMOUS)),
             drivetrain.runOnce(() -> drivetrain.seedFieldCentric(Rotation2d.kZero)),
-            // Then slowly drive forward (away from us) for 5 seconds.
             drivetrain.applyRequest(() ->
-                drive.withVelocityX(0.5)
+                autoDrive.withVelocityX(1.0)
                     .withVelocityY(0)
                     .withRotationalRate(0)
-            )
-            .withTimeout(5.0),
-            // Finally idle for the rest of auton
+            ).withTimeout(5.0),
             drivetrain.applyRequest(() -> idle)
-        );
+        ).finallyDo(() -> transitionTo(DriverStation.isTeleop() ? RobotState.TELEOP_DRIVE : RobotState.DISABLED));
     }
 
     public Command getAutonomousCommand() {
-        return autoChooser.getSelected();
+        Command selected = autoChooser.getSelected();
+        if (selected == null) {
+            return Commands.none();
+        }
+        return Commands.sequence(
+            Commands.runOnce(() -> transitionTo(RobotState.AUTONOMOUS)),
+            selected
+        ).finallyDo(() -> transitionTo(DriverStation.isTeleop() ? RobotState.TELEOP_DRIVE : RobotState.DISABLED));
     }
 }

@@ -1,0 +1,12 @@
+package frc.robot.subsystems;
+
+public enum DrivetrainState {
+    IDLE,
+    FIELD_CENTRIC,
+    BRAKE,
+    POINT_WHEELS,
+    SYSID_DYNAMIC_FORWARD,
+    SYSID_DYNAMIC_REVERSE,
+    SYSID_QUASISTATIC_FORWARD,
+    SYSID_QUASISTATIC_REVERSE
+}
