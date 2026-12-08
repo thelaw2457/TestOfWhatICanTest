@@ -136,6 +136,8 @@ public class RobotContainer {
 
         // Reset field-centric heading
         driverXbox.a().onTrue(drivetrain.runOnce(drivetrain::seedFieldCentric));
+        // snap to face el taggo 11
+        driverXbox.leftBumper().whileTrue(drivetrain.alignToTag11Command());
 
         drivetrain.registerTelemetry(logger::telemeterize);
     }

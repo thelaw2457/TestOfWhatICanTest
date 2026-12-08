@@ -3,6 +3,7 @@ package frc.robot.subsystems;
 public enum DrivetrainState {
     IDLE,
     FIELD_CENTRIC,
+    ALIGN_TAG_11,
     BRAKE,
     POINT_WHEELS,
     SYSID_DYNAMIC_FORWARD,

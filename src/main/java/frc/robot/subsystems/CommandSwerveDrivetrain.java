@@ -4,12 +4,7 @@ import static edu.wpi.first.units.Units.*;
 
 import java.util.Optional;
 import java.util.function.Supplier;
-//vision
-import edu.wpi.first.math.VecBuilder;
-import frc.robot.LimelightHelpers;
-//simulation
-import edu.wpi.first.wpilibj.smartdashboard.Field2d;
-import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;
+
 import com.ctre.phoenix6.SignalLogger;
 import com.ctre.phoenix6.Utils;
 import com.ctre.phoenix6.swerve.SwerveDrivetrainConstants;
@@ -21,7 +16,9 @@ import com.pathplanner.lib.config.PIDConstants;
 import com.pathplanner.lib.config.RobotConfig;
 import com.pathplanner.lib.controllers.PPHolonomicDriveController;
 
+import edu.wpi.first.math.MathUtil;
 import edu.wpi.first.math.Matrix;
+import edu.wpi.first.math.VecBuilder;
 import edu.wpi.first.math.geometry.Pose2d;
 import edu.wpi.first.math.geometry.Rotation2d;
 import edu.wpi.first.math.numbers.N1;
@@ -30,21 +27,31 @@ import edu.wpi.first.wpilibj.DriverStation;
 import edu.wpi.first.wpilibj.DriverStation.Alliance;
 import edu.wpi.first.wpilibj.Notifier;
 import edu.wpi.first.wpilibj.RobotController;
+import edu.wpi.first.wpilibj.smartdashboard.Field2d;
+import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;
 import edu.wpi.first.wpilibj2.command.Command;
+import edu.wpi.first.wpilibj2.command.Commands;
 import edu.wpi.first.wpilibj2.command.Subsystem;
 import edu.wpi.first.wpilibj2.command.sysid.SysIdRoutine;
 
+import frc.robot.LimelightHelpers;
 import frc.robot.generated.TunerConstants.TunerSwerveDrivetrain;
 
 public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Subsystem {
     private static final String LEFT_LL = "limelight-left";
     private static final String RIGHT_LL = "limelight-right";
+    private static final int kTargetTagId = 11;
+    private static final double kTagSearchOmegaRadPerSec = 1.0;
+
+    /* Target field heading where Tag 11 is located (-90 deg: 0 deg turns right, 180 deg turns left) */
+    private static final Rotation2d kTag11TargetHeading = Rotation2d.fromDegrees(-90.0);
+
     private double lastLeftTimestamp = -1.0;
     private double lastRightTimestamp = -1.0;
     private static final double kSimLoopPeriod = 0.004; // 4 ms
     private Notifier m_simNotifier = null;
     private double m_lastSimTime;
-    private Field2d m_field = new Field2d();
+    private final Field2d m_field = new Field2d();
 
     /* Blue alliance sees forward as 0 degrees (toward red alliance wall) */
     private static final Rotation2d kBlueAlliancePerspectiveRotation = Rotation2d.kZero;
@@ -61,6 +68,9 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     private Rotation2d m_desiredWheelAngle = Rotation2d.kZero;
     private double m_deadband = 0.0;
     private double m_rotationalDeadband = 0.0;
+
+    /* +1.0 = turning left (CCW), -1.0 = turning right (CW) */
+    private double m_searchTurnDirection = -1.0;
 
     /* Reusable SwerveRequests */
     private final SwerveRequest.Idle m_idleRequest = new SwerveRequest.Idle();
@@ -180,6 +190,9 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
             m_state = DrivetrainState.IDLE;
             return;
         }
+        if (nextState == DrivetrainState.ALIGN_TAG_11 && m_state != DrivetrainState.ALIGN_TAG_11) {
+            m_searchTurnDirection = computeShortestTurnDirectionToTag(kTargetTagId);
+        }
         m_state = nextState;
     }
 
@@ -207,6 +220,23 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
                         .withVelocityY(m_desiredVy)
                         .withRotationalRate(m_desiredOmega)
                 );
+                case ALIGN_TAG_11 -> {
+                    if (hasCompletedTagSearch(kTargetTagId)) {
+                        setControl(
+                            m_fieldCentricRequest
+                                .withVelocityX(m_desiredVx)
+                                .withVelocityY(m_desiredVy)
+                                .withRotationalRate(0.0)
+                        );
+                    } else {
+                        setControl(
+                            m_fieldCentricRequest
+                                .withVelocityX(m_desiredVx)
+                                .withVelocityY(m_desiredVy)
+                                .withRotationalRate(m_searchTurnDirection * kTagSearchOmegaRadPerSec)
+                        );
+                    }
+                }
                 case BRAKE -> setControl(m_brakeRequest);
                 case POINT_WHEELS -> setControl(
                     m_pointRequest.withModuleDirection(m_desiredWheelAngle)
@@ -220,45 +250,116 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
             }
         }).ignoringDisable(true);
     }
-        private void updateLimelightVision(){
-            // get field relativeheading from ctre's pose state
-            double yaw = getState().Pose.getRotation().getDegrees();
-            //send heading to both limelights for megatag 2
-            LimelightHelpers.SetRobotOrientation(LEFT_LL, yaw, 0, 0, 0, 0,0);
-            LimelightHelpers.SetRobotOrientation(RIGHT_LL, yaw, 0, 0, 0, 0,0);
-            // read both cameras
-            LimelightHelpers.PoseEstimate left = LimelightHelpers.getBotPoseEstimate_wpiBlue(LEFT_LL);
-            LimelightHelpers.PoseEstimate right = LimelightHelpers.getBotPoseEstimate_wpiBlue(RIGHT_LL);
-            addVisionEstimate(left, true);
-            addVisionEstimate(right, false);
+
+    private void updateLimelightVision() {
+        // Get field-relative heading from CTRE's pose state
+        double yaw = getState().Pose.getRotation().getDegrees();
+        // Send heading to both Limelights for MegaTag 2
+        LimelightHelpers.SetRobotOrientation(LEFT_LL, yaw, 0, 0, 0, 0, 0);
+        LimelightHelpers.SetRobotOrientation(RIGHT_LL, yaw, 0, 0, 0, 0, 0);
+        // Read both cameras
+        LimelightHelpers.PoseEstimate left = LimelightHelpers.getBotPoseEstimate_wpiBlue(LEFT_LL);
+        LimelightHelpers.PoseEstimate right = LimelightHelpers.getBotPoseEstimate_wpiBlue(RIGHT_LL);
+        addVisionEstimate(left, true);
+        addVisionEstimate(right, false);
+    }
+
+    private void addVisionEstimate(LimelightHelpers.PoseEstimate estimate, boolean leftCamera) {
+        if (estimate == null) return;
+        if (!estimate.isMegaTag2) return;
+        if (estimate.tagCount < 1) return;
+        if (estimate.avgTagDist > 6.0) return; // Ignore if too far away
+        if (!Double.isFinite(estimate.timestampSeconds)) return;
+        if (!Double.isFinite(estimate.avgTagDist)) return;
+        if (!Double.isFinite(estimate.pose.getX())) return;
+        if (!Double.isFinite(estimate.pose.getY())) return;
+
+        // Reject duplicate camera frames
+        if (leftCamera) {
+            if (estimate.timestampSeconds <= lastLeftTimestamp) return;
+            lastLeftTimestamp = estimate.timestampSeconds;
+        } else {
+            if (estimate.timestampSeconds <= lastRightTimestamp) return;
+            lastRightTimestamp = estimate.timestampSeconds;
         }
-        private void addVisionEstimate(LimelightHelpers.PoseEstimate estimate, boolean frontCamera) {
-            if (estimate == null )  return;
-            if(!estimate.isMegaTag2) return;
-            if (estimate.tagCount < 1) return;
-            if (estimate.avgTagDist > 6.0) return; // ignore if too far away
-            if(! Double.isFinite(estimate.timestampSeconds)) return;
-            if(! Double.isFinite(estimate.avgTagDist)) return;
-            if(! Double.isFinite(estimate.pose.getX())) return;
-            if( ! Double.isFinite(estimate.pose.getY())){
-                return;
-            } 
-            //reject duplicate camera frames
-            if(frontCamera){
-                if(estimate.timestampSeconds <= lastLeftTimestamp) return;
-                lastLeftTimestamp = estimate.timestampSeconds;
-            } else {
-                if(estimate.timestampSeconds <= lastRightTimestamp) return;
-                lastRightTimestamp = estimate.timestampSeconds;
+
+        // Calculate measurement uncertainty
+        double stdDevX = 0.15 + 0.05 * estimate.avgTagDist * estimate.avgTagDist / estimate.tagCount;
+        double stdDevTheta = estimate.tagCount >= 2 ? Math.toRadians(30.0) : 9999999.0;
+
+        addVisionMeasurement(
+            estimate.pose,
+            estimate.timestampSeconds,
+            VecBuilder.fill(stdDevX, stdDevX, stdDevTheta)
+        );
+    }
+
+    private boolean cameraSeesTag(String limelightName, int tagId) {
+        if (!LimelightHelpers.getTV(limelightName)) {
+            return false;
+        }
+        if ((int) LimelightHelpers.getFiducialID(limelightName) == tagId) {
+            return true;
+        }
+        for (LimelightHelpers.RawFiducial fiducial : LimelightHelpers.getRawFiducials(limelightName)) {
+            if (fiducial.id == tagId) {
+                return true;
             }
-            //calculate measurment uncertainty
-            double stdDevX = .15 + .05 * estimate.avgTagDist *estimate.avgTagDist /estimate.tagCount; // 15cm + 5cm per meter squared
-            //add measurement to ctre's pose estimator
-            addVisionMeasurement(estimate.pose, estimate.timestampSeconds, VecBuilder.fill(stdDevX, stdDevX, 9999999.0));
-               
-            
-           
         }
+        return false;
+    }
+
+    /**
+     * Returns -1.0 (turn right / CW) when heading is near 0 deg,
+     * and +1.0 (turn left / CCW) when heading is near 180 deg.
+     */
+    private double computeShortestTurnDirectionToTag(int tagId) {
+        boolean leftSees = cameraSeesTag(LEFT_LL, tagId);
+        boolean rightSees = cameraSeesTag(RIGHT_LL, tagId);
+
+        // If one camera already sees Tag 11, turn toward the blind camera
+        if (leftSees && !rightSees) {
+            return 1.0;  // Turn left (CCW) so right camera sweeps onto the tag
+        } else if (rightSees && !leftSees) {
+            return -1.0; // Turn right (CW) so left camera sweeps onto the tag
+        }
+
+        // Compute wrapped error to -90 deg:
+        // At 0 deg -> error is -90 deg (< 0) -> returns -1.0 (turn right)
+        // At 180 deg -> error is +90 deg (>= 0) -> returns +1.0 (turn left)
+        Rotation2d currentHeading = getState().Pose.getRotation();
+        double headingErrorRad = MathUtil.angleModulus(
+            kTag11TargetHeading.minus(currentHeading).getRadians()
+        );
+
+        return headingErrorRad >= 0.0 ? 1.0 : -1.0;
+    }
+
+    /**
+     * Turning right (-1.0) finishes when LEFT_LL sees Tag 11.
+     * Turning left (+1.0) finishes when RIGHT_LL sees Tag 11.
+     */
+    private boolean hasCompletedTagSearch(int tagId) {
+        if (m_searchTurnDirection < 0.0) {
+            return cameraSeesTag(LEFT_LL, tagId);
+        } else {
+            return cameraSeesTag(RIGHT_LL, tagId);
+        }
+    }
+
+    /**
+     * Turns right if heading is 0 deg, left if heading is 180 deg, and stops
+     * once the trailing camera sees Tag 11.
+     */
+    public Command alignToTag11Command() {
+        return Commands.startEnd(
+            () -> requestState(DrivetrainState.ALIGN_TAG_11),
+            () -> requestState(DrivetrainState.FIELD_CENTRIC)
+        )
+        .until(() -> hasCompletedTagSearch(kTargetTagId))
+        .withName("AlignToTag11");
+    }
+
     private void configurePathPlanner() {
         try {
             RobotConfig config = RobotConfig.fromGUISettings();
@@ -312,6 +413,12 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
         }
         updateLimelightVision();
         m_field.setRobotPose(getState().Pose);
+
+        SmartDashboard.putString("Drive/State", m_state.name());
+        SmartDashboard.putNumber("Drive/HeadingDeg", getState().Pose.getRotation().getDegrees());
+        SmartDashboard.putString("Tag11/TurnDir", m_searchTurnDirection >= 0 ? "LEFT (CCW)" : "RIGHT (CW)");
+        SmartDashboard.putBoolean("Tag11/LeftSees", cameraSeesTag(LEFT_LL, kTargetTagId));
+        SmartDashboard.putBoolean("Tag11/RightSees", cameraSeesTag(RIGHT_LL, kTargetTagId));
     }
 
     private void startSimThread() {
