@@ -7,6 +7,9 @@ import java.util.function.Supplier;
 //vision
 import edu.wpi.first.math.VecBuilder;
 import frc.robot.LimelightHelpers;
+//simulation
+import edu.wpi.first.wpilibj.smartdashboard.Field2d;
+import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;
 import com.ctre.phoenix6.SignalLogger;
 import com.ctre.phoenix6.Utils;
 import com.ctre.phoenix6.swerve.SwerveDrivetrainConstants;
@@ -41,6 +44,7 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     private static final double kSimLoopPeriod = 0.004; // 4 ms
     private Notifier m_simNotifier = null;
     private double m_lastSimTime;
+    private Field2d m_field = new Field2d();
 
     /* Blue alliance sees forward as 0 degrees (toward red alliance wall) */
     private static final Rotation2d kBlueAlliancePerspectiveRotation = Rotation2d.kZero;
@@ -125,6 +129,7 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     ) {
         super(drivetrainConstants, modules);
         configurePathPlanner();
+        SmartDashboard.putData("Field", m_field);
         if (Utils.isSimulation()) {
             startSimThread();
         }
@@ -137,6 +142,7 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     ) {
         super(drivetrainConstants, odometryUpdateFrequency, modules);
         configurePathPlanner();
+        SmartDashboard.putData("Field", m_field);
         if (Utils.isSimulation()) {
             startSimThread();
         }
@@ -151,6 +157,7 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     ) {
         super(drivetrainConstants, odometryUpdateFrequency, odometryStandardDeviation, visionStandardDeviation, modules);
         configurePathPlanner();
+        SmartDashboard.putData("Field", m_field);
         if (Utils.isSimulation()) {
             startSimThread();
         }
@@ -304,6 +311,7 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
             });
         }
         updateLimelightVision();
+        m_field.setRobotPose(getState().Pose);
     }
 
     private void startSimThread() {
