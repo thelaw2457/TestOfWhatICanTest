@@ -4,7 +4,9 @@ import static edu.wpi.first.units.Units.*;
 
 import java.util.Optional;
 import java.util.function.Supplier;
-
+//vision
+import edu.wpi.first.math.VecBuilder;
+import frc.robot.LimelightHelpers;
 import com.ctre.phoenix6.SignalLogger;
 import com.ctre.phoenix6.Utils;
 import com.ctre.phoenix6.swerve.SwerveDrivetrainConstants;
@@ -32,6 +34,8 @@ import edu.wpi.first.wpilibj2.command.sysid.SysIdRoutine;
 import frc.robot.generated.TunerConstants.TunerSwerveDrivetrain;
 
 public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Subsystem {
+    private static final String LEFT_LL = "limelight-left";
+    private static final String RIGHT_LL = "limelight-right";
     private static final double kSimLoopPeriod = 0.004; // 4 ms
     private Notifier m_simNotifier = null;
     private double m_lastSimTime;
@@ -259,6 +263,71 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
                 m_hasAppliedOperatorPerspective = true;
             });
         }
+    }
+
+    private void updateLimelightVision(){
+        // use CTRE's current field reletave heading , maintained by the pigeon 
+        double yaw = getState().Pose.getRotation().getDegrees();
+        //send heading to both limelights for megatag 2
+        LimelightHelpers.SetRobotOrientation(LEFT_LL, yaw, 0, 0, 0, 0, 0);
+        LimelightHelpers.SetRobotOrientation(RIGHT_LL, yaw, 0,0,0,0,0);
+         LimelightHelpers.PoseEstimate left = LimelightHelpers.getBotPoseEstimate_wpiBlue_MegaTag2(LEFT_LL);
+        LimelightHelpers.PoseEstimate right = LimelightHelpers.getBotPoseEstimate_wpiBlue_MegaTag2(RIGHT_LL);
+        addVisionEstimate(left, true);
+        addVisionEstimate(right, false);
+
+
+
+
+
+        
+    }
+    private void addVisionEstimate(LimelightHelpers.PoseEstimate estimate, boolean frontCamera) {
+        if (estimate == null) return;
+        // only accept megatag 2 estimates
+        if (estimate.isMegaTag2) return;
+        // must see at least 1 apriltag
+        if (estimate.tagCount < 1) return;
+        // reject excessively distant tags
+        if (estimate.avgTagDistance > 6.0) return;
+        //reject invalid measurements
+        if(!
+        Double.isFinite(estimate.timestampSeconds);
+        ||! 
+        Double.isFinite(estimate.avgTagDist)
+        ||! 
+        Double.isFinite(estimate.pose.getX())
+        ||!
+        Double.isFinite(estimate.pose.getY())){
+            return;
+        }
+        //prevent adding the same camera frame repeatedly
+        if (frontCamera){if( estimate.timestampSeconds <= lastFrontTimestamp) return; 
+            lastFrontTimestamp = estimate.timestampSeconds;}
+        else{if (estimate.timestampSeconds <= lastRearTimestamp) return; 
+            lastRearTimestamp = estimate.timestampSeconds;
+        }
+
+        //calculate vision uncertainty
+        double xyStdDev = .1 + .02 * estimate.avgTagDist * estimate.avgTagDist / estimate.tagCount;
+         // 0.1 m + 2 cm per meter of distance
+         //megatag 2 relies on gyro heading. dont let vision override the pigeeon heading
+        addVisionMeasurement(estimate.pose, estimate.timestampSeconds, VecBuilder.fill(xyStdDev, xyStdDev, 9999999.0));
+    }
+        Pose2d visionPose = new Pose2d(
+            estimate.position.getX(),
+            estimate.position.getY(),
+            Rotation2d.fromDegrees(estimate.rotation.getZ())
+        );
+
+        double timestampSeconds = Utils.currentTimeSeconds() - estimate.latency_millis / 1000.0;
+
+        // Use different standard deviations for left and right limelights
+        Matrix<N3, N1> visionStdDevs = isLeft
+            ? VecBuilder.fill(0.05, 0.05, Math.toRadians(2.0)) // Left limelight std devs
+            : VecBuilder.fill(0.1, 0.1, Math.toRadians(5.0));   // Right limelight std devs
+
+        addVisionMeasurement(visionPose, timestampSeconds, visionStdDevs);
     }
 
     private void startSimThread() {
