@@ -4,6 +4,7 @@ import static edu.wpi.first.units.Units.*;
 
 import com.ctre.phoenix6.swerve.SwerveRequest;
 import com.pathplanner.lib.auto.AutoBuilder;
+import com.pathplanner.lib.auto.NamedCommands;
 
 import edu.wpi.first.math.geometry.Rotation2d;
 import edu.wpi.first.wpilibj.DriverStation;
@@ -46,6 +47,7 @@ public class RobotContainer {
     public RobotContainer() {
         drivetrain.configureDeadbands(MaxSpeed * 0.1, MaxAngularRate * 0.1);
         drivetrain.setDefaultCommand(drivetrain.runStateMachine());
+        NamedCommands.registerCommand("TrackTag11", drivetrain.trackTag11Command());
 
         configureBindings();
 
@@ -137,7 +139,7 @@ public class RobotContainer {
         // Reset field-centric heading
         driverXbox.a().onTrue(drivetrain.runOnce(drivetrain::seedFieldCentric));
         // snap to face el taggo 11
-        driverXbox.leftBumper().whileTrue(drivetrain.alignToTag11Command());
+        driverXbox.leftBumper().whileTrue(drivetrain.trackTag11Command());
 
         drivetrain.registerTelemetry(logger::telemeterize);
     }

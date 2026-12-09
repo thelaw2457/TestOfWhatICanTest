@@ -4,6 +4,7 @@ public enum DrivetrainState {
     IDLE,
     FIELD_CENTRIC,
     ALIGN_TAG_11,
+    AUTO,
     BRAKE,
     POINT_WHEELS,
     SYSID_DYNAMIC_FORWARD,

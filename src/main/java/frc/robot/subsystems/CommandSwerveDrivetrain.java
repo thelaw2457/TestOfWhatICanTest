@@ -19,6 +19,7 @@ import com.pathplanner.lib.controllers.PPHolonomicDriveController;
 import edu.wpi.first.math.MathUtil;
 import edu.wpi.first.math.Matrix;
 import edu.wpi.first.math.VecBuilder;
+import edu.wpi.first.math.controller.PIDController;
 import edu.wpi.first.math.geometry.Pose2d;
 import edu.wpi.first.math.geometry.Rotation2d;
 import edu.wpi.first.math.numbers.N1;
@@ -43,8 +44,8 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     private static final int kTargetTagId = 11;
     private static final double kTagSearchOmegaRadPerSec = 1.0;
 
-    /* Target field heading where Tag 11 is located (-90 deg: 0 deg turns right, 180 deg turns left) */
-    private static final Rotation2d kTag11TargetHeading = Rotation2d.fromDegrees(-90.0);
+    /* Target heading used to pick search direction: 0 deg -> turns right (-1), 180 deg -> turns left (+1) */
+    private static final Rotation2d kTag11SearchHeading = Rotation2d.fromDegrees(-90.0);
 
     private double lastLeftTimestamp = -1.0;
     private double lastRightTimestamp = -1.0;
@@ -72,10 +73,17 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     /* +1.0 = turning left (CCW), -1.0 = turning right (CW) */
     private double m_searchTurnDirection = -1.0;
 
+    /* Closed-loop controller used both in Teleop and as PathPlanner rotation override in Auto */
+    private final PIDController m_tagHeadingPid = new PIDController(6.0, 0.0, 0.15);
+
     /* Reusable SwerveRequests */
     private final SwerveRequest.Idle m_idleRequest = new SwerveRequest.Idle();
     private final SwerveRequest.FieldCentric m_fieldCentricRequest = new SwerveRequest.FieldCentric()
         .withDriveRequestType(DriveRequestType.OpenLoopVoltage);
+    private final SwerveRequest.FieldCentricFacingAngle m_facingAngleRequest =
+        new SwerveRequest.FieldCentricFacingAngle()
+            .withDriveRequestType(DriveRequestType.OpenLoopVoltage)
+            .withForwardPerspective(SwerveRequest.ForwardPerspectiveValue.BlueAlliance);
     private final SwerveRequest.SwerveDriveBrake m_brakeRequest = new SwerveRequest.SwerveDriveBrake();
     private final SwerveRequest.PointWheelsAt m_pointRequest = new SwerveRequest.PointWheelsAt();
     private final SwerveRequest.ApplyRobotSpeeds m_pathApplyRobotSpeeds =
@@ -138,6 +146,7 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
         SwerveModuleConstants<?, ?, ?>... modules
     ) {
         super(drivetrainConstants, modules);
+        configureHeadingController();
         configurePathPlanner();
         SmartDashboard.putData("Field", m_field);
         if (Utils.isSimulation()) {
@@ -151,6 +160,7 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
         SwerveModuleConstants<?, ?, ?>... modules
     ) {
         super(drivetrainConstants, odometryUpdateFrequency, modules);
+        configureHeadingController();
         configurePathPlanner();
         SmartDashboard.putData("Field", m_field);
         if (Utils.isSimulation()) {
@@ -166,6 +176,7 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
         SwerveModuleConstants<?, ?, ?>... modules
     ) {
         super(drivetrainConstants, odometryUpdateFrequency, odometryStandardDeviation, visionStandardDeviation, modules);
+        configureHeadingController();
         configurePathPlanner();
         SmartDashboard.putData("Field", m_field);
         if (Utils.isSimulation()) {
@@ -173,10 +184,20 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
         }
     }
 
+    private void configureHeadingController() {
+        m_facingAngleRequest.HeadingController.setPID(6.0, 0.0, 0.15);
+        m_facingAngleRequest.HeadingController.enableContinuousInput(-Math.PI, Math.PI);
+
+        m_tagHeadingPid.enableContinuousInput(-Math.PI, Math.PI);
+    }
+
     public void configureDeadbands(double translationDeadband, double rotationalDeadband) {
         m_deadband = translationDeadband;
         m_rotationalDeadband = rotationalDeadband;
         m_fieldCentricRequest
+            .withDeadband(m_deadband)
+            .withRotationalDeadband(m_rotationalDeadband);
+        m_facingAngleRequest
             .withDeadband(m_deadband)
             .withRotationalDeadband(m_rotationalDeadband);
     }
@@ -191,7 +212,8 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
             return;
         }
         if (nextState == DrivetrainState.ALIGN_TAG_11 && m_state != DrivetrainState.ALIGN_TAG_11) {
-            m_searchTurnDirection = computeShortestTurnDirectionToTag(kTargetTagId);
+            m_searchTurnDirection = computeTurnDirectionFromHeading();
+            m_tagHeadingPid.reset();
         }
         m_state = nextState;
     }
@@ -210,10 +232,15 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
         return run(() -> {
             if (DriverStation.isDisabled()) {
                 m_state = DrivetrainState.IDLE;
+            } else if (DriverStation.isAutonomousEnabled() && m_state != DrivetrainState.ALIGN_TAG_11) {
+                m_state = DrivetrainState.AUTO;
             }
 
             switch (m_state) {
                 case IDLE -> setControl(m_idleRequest);
+                case AUTO -> {
+                    // Handled by PathPlanner AutoBuilder
+                }
                 case FIELD_CENTRIC -> setControl(
                     m_fieldCentricRequest
                         .withVelocityX(m_desiredVx)
@@ -221,19 +248,16 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
                         .withRotationalRate(m_desiredOmega)
                 );
                 case ALIGN_TAG_11 -> {
-                    if (hasCompletedTagSearch(kTargetTagId)) {
+                    // In Auto while PathPlanner is actively driving a path, PathPlanner applies
+                    // computeTag11OmegaRadPerSec() via overrideRotationFeedback.
+                    // In Teleop (or stationary in Auto), apply translation + Tag 11 centering directly.
+                    if (!DriverStation.isAutonomousEnabled() || getCurrentCommand() == this.getDefaultCommand()) {
+                        double omega = computeTag11OmegaRadPerSec();
                         setControl(
                             m_fieldCentricRequest
                                 .withVelocityX(m_desiredVx)
                                 .withVelocityY(m_desiredVy)
-                                .withRotationalRate(0.0)
-                        );
-                    } else {
-                        setControl(
-                            m_fieldCentricRequest
-                                .withVelocityX(m_desiredVx)
-                                .withVelocityY(m_desiredVy)
-                                .withRotationalRate(m_searchTurnDirection * kTagSearchOmegaRadPerSec)
+                                .withRotationalRate(omega)
                         );
                     }
                 }
@@ -251,13 +275,35 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
         }).ignoringDisable(true);
     }
 
+    /**
+     * Computes rotational velocity (rad/s):
+     * 1. Until BOTH cameras see Tag 11, rotates in the direction chosen from heading
+     *    (0 deg -> right / -1.0, 180 deg -> left / +1.0).
+     * 2. Once BOTH cameras see Tag 11, holds Tag 11 centered between both cameras
+     *    (leftTx + rightTx = 0) while strafing or driving a path.
+     */
+    private double computeTag11OmegaRadPerSec() {
+        Optional<Double> leftTx = getTagTxDegrees(LEFT_LL, kTargetTagId);
+        Optional<Double> rightTx = getTagTxDegrees(RIGHT_LL, kTargetTagId);
+
+        if (leftTx.isPresent() && rightTx.isPresent()) {
+            // Both cameras see Tag 11: average tx is 0 deg when Tag 11 is centered between both cameras
+            double avgTxDeg = 0.5 * (leftTx.get() + rightTx.get());
+            Rotation2d currentHeading = getState().Pose.getRotation();
+            Rotation2d targetHeading = currentHeading.minus(Rotation2d.fromDegrees(avgTxDeg));
+            return m_tagHeadingPid.calculate(currentHeading.getRadians(), targetHeading.getRadians());
+        }
+
+        // Keep turning in the heading-selected direction (0 deg -> right, 180 deg -> left)
+        // until BOTH cameras see Tag 11
+        return m_searchTurnDirection * kTagSearchOmegaRadPerSec;
+    }
+
     private void updateLimelightVision() {
-        // Get field-relative heading from CTRE's pose state
         double yaw = getState().Pose.getRotation().getDegrees();
-        // Send heading to both Limelights for MegaTag 2
         LimelightHelpers.SetRobotOrientation(LEFT_LL, yaw, 0, 0, 0, 0, 0);
         LimelightHelpers.SetRobotOrientation(RIGHT_LL, yaw, 0, 0, 0, 0, 0);
-        // Read both cameras
+
         LimelightHelpers.PoseEstimate left = LimelightHelpers.getBotPoseEstimate_wpiBlue(LEFT_LL);
         LimelightHelpers.PoseEstimate right = LimelightHelpers.getBotPoseEstimate_wpiBlue(RIGHT_LL);
         addVisionEstimate(left, true);
@@ -268,13 +314,12 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
         if (estimate == null) return;
         if (!estimate.isMegaTag2) return;
         if (estimate.tagCount < 1) return;
-        if (estimate.avgTagDist > 6.0) return; // Ignore if too far away
+        if (estimate.avgTagDist > 6.0) return;
         if (!Double.isFinite(estimate.timestampSeconds)) return;
         if (!Double.isFinite(estimate.avgTagDist)) return;
         if (!Double.isFinite(estimate.pose.getX())) return;
         if (!Double.isFinite(estimate.pose.getY())) return;
 
-        // Reject duplicate camera frames
         if (leftCamera) {
             if (estimate.timestampSeconds <= lastLeftTimestamp) return;
             lastLeftTimestamp = estimate.timestampSeconds;
@@ -283,7 +328,6 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
             lastRightTimestamp = estimate.timestampSeconds;
         }
 
-        // Calculate measurement uncertainty
         double stdDevX = 0.15 + 0.05 * estimate.avgTagDist * estimate.avgTagDist / estimate.tagCount;
         double stdDevTheta = estimate.tagCount >= 2 ? Math.toRadians(30.0) : 9999999.0;
 
@@ -295,69 +339,61 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     }
 
     private boolean cameraSeesTag(String limelightName, int tagId) {
-        if (!LimelightHelpers.getTV(limelightName)) {
-            return false;
-        }
-        if ((int) LimelightHelpers.getFiducialID(limelightName) == tagId) {
-            return true;
-        }
-        for (LimelightHelpers.RawFiducial fiducial : LimelightHelpers.getRawFiducials(limelightName)) {
-            if (fiducial.id == tagId) {
-                return true;
-            }
-        }
-        return false;
+        return getTagTxDegrees(limelightName, tagId).isPresent();
     }
 
     /**
-     * Returns -1.0 (turn right / CW) when heading is near 0 deg,
-     * and +1.0 (turn left / CCW) when heading is near 180 deg.
+     * Returns the horizontal offset (tx in degrees) to the requested tag ID if visible on that Limelight.
      */
-    private double computeShortestTurnDirectionToTag(int tagId) {
-        boolean leftSees = cameraSeesTag(LEFT_LL, tagId);
-        boolean rightSees = cameraSeesTag(RIGHT_LL, tagId);
-
-        // If one camera already sees Tag 11, turn toward the blind camera
-        if (leftSees && !rightSees) {
-            return 1.0;  // Turn left (CCW) so right camera sweeps onto the tag
-        } else if (rightSees && !leftSees) {
-            return -1.0; // Turn right (CW) so left camera sweeps onto the tag
+    private Optional<Double> getTagTxDegrees(String limelightName, int tagId) {
+        if (!LimelightHelpers.getTV(limelightName)) {
+            return Optional.empty();
         }
+        if ((int) LimelightHelpers.getFiducialID(limelightName) == tagId) {
+            return Optional.of(LimelightHelpers.getTX(limelightName));
+        }
+        for (LimelightHelpers.RawFiducial fiducial : LimelightHelpers.getRawFiducials(limelightName)) {
+            if (fiducial.id == tagId) {
+                return Optional.of(fiducial.txnc);
+            }
+        }
+        return Optional.empty();
+    }
 
-        // Compute wrapped error to -90 deg:
-        // At 0 deg -> error is -90 deg (< 0) -> returns -1.0 (turn right)
-        // At 180 deg -> error is +90 deg (>= 0) -> returns +1.0 (turn left)
+    /**
+     * Always chooses turn direction from the robot's current heading:
+     * - Heading near 0 deg   -> returns -1.0 (turn right / CW)
+     * - Heading near 180 deg -> returns +1.0 (turn left / CCW)
+     */
+    private double computeTurnDirectionFromHeading() {
         Rotation2d currentHeading = getState().Pose.getRotation();
         double headingErrorRad = MathUtil.angleModulus(
-            kTag11TargetHeading.minus(currentHeading).getRadians()
+            kTag11SearchHeading.minus(currentHeading).getRadians()
         );
 
         return headingErrorRad >= 0.0 ? 1.0 : -1.0;
     }
 
     /**
-     * Turning right (-1.0) finishes when LEFT_LL sees Tag 11.
-     * Turning left (+1.0) finishes when RIGHT_LL sees Tag 11.
+     * Works in BOTH Auto and Teleop:
+     * - When started, checks heading (0 deg -> turns right, 180 deg -> turns left) until both cameras see Tag 11.
+     * - Once both cameras see Tag 11, keeps Tag 11 centered between both cameras while strafing or running Auto paths.
      */
-    private boolean hasCompletedTagSearch(int tagId) {
-        if (m_searchTurnDirection < 0.0) {
-            return cameraSeesTag(LEFT_LL, tagId);
-        } else {
-            return cameraSeesTag(RIGHT_LL, tagId);
-        }
-    }
-
-    /**
-     * Turns right if heading is 0 deg, left if heading is 180 deg, and stops
-     * once the trailing camera sees Tag 11.
-     */
-    public Command alignToTag11Command() {
+    public Command trackTag11Command() {
         return Commands.startEnd(
-            () -> requestState(DrivetrainState.ALIGN_TAG_11),
-            () -> requestState(DrivetrainState.FIELD_CENTRIC)
-        )
-        .until(() -> hasCompletedTagSearch(kTargetTagId))
-        .withName("AlignToTag11");
+            () -> {
+                requestState(DrivetrainState.ALIGN_TAG_11);
+                PPHolonomicDriveController.overrideRotationFeedback(this::computeTag11OmegaRadPerSec);
+            },
+            () -> {
+                PPHolonomicDriveController.clearRotationFeedbackOverride();
+                requestState(
+                    DriverStation.isAutonomousEnabled()
+                        ? DrivetrainState.AUTO
+                        : DrivetrainState.FIELD_CENTRIC
+                );
+            }
+        ).withName("TrackTag11");
     }
 
     private void configurePathPlanner() {
@@ -419,6 +455,10 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
         SmartDashboard.putString("Tag11/TurnDir", m_searchTurnDirection >= 0 ? "LEFT (CCW)" : "RIGHT (CW)");
         SmartDashboard.putBoolean("Tag11/LeftSees", cameraSeesTag(LEFT_LL, kTargetTagId));
         SmartDashboard.putBoolean("Tag11/RightSees", cameraSeesTag(RIGHT_LL, kTargetTagId));
+        SmartDashboard.putBoolean(
+            "Tag11/CenteredBoth",
+            cameraSeesTag(LEFT_LL, kTargetTagId) && cameraSeesTag(RIGHT_LL, kTargetTagId)
+        );
     }
 
     private void startSimThread() {
